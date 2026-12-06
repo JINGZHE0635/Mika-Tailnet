@@ -1,0 +1,1041 @@
+diff --git a/app/build.gradle.kts b/app/build.gradle.kts
+index 4310497..eec7796 100644
+--- a/app/build.gradle.kts
++++ b/app/build.gradle.kts
+@@ -138,6 +138,9 @@ dependencies {
+     implementation(libs.shizuku.provider)
+     // 离线语音识别:sherpa-onnx 2.0.3(静态链接 onnxruntime),不在 Maven 上,放在 app/libs,校验值见 app/libs/README.md
+     implementation(files("libs/sherpa-onnx-2.0.3-static.aar"))
++    // 内嵌 Tailscale（tsnet 用户态 netstack）:gomobile bind 产出，只带 arm64-v8a。
++    // 生成方式见 app/libs/README-tailnet.md。
++    implementation(files("libs/tailnet.aar"))
+ 
+     testImplementation(libs.junit)
+     testImplementation(libs.kotlinx.coroutines.test)
+diff --git a/app/src/main/java/com/wangzan101/mika/MikaApp.kt b/app/src/main/java/com/wangzan101/mika/MikaApp.kt
+index 6d90eaf..2041ac7 100644
+--- a/app/src/main/java/com/wangzan101/mika/MikaApp.kt
++++ b/app/src/main/java/com/wangzan101/mika/MikaApp.kt
+@@ -195,6 +195,7 @@ class MikaApp : Application(), WebOwner, SandboxOwner, TaskEnvironment.Owner, Ph
+                 migrateTaskOwner = remoteTasks::migrateUsbOwner),
+             remoteTasks, deviceAccess,
+             com.wangzan101.mika.settings.RelaySettings(settingsDir, com.wangzan101.mika.settings.KeystoreKeyCipher("mika-remote-relay")),
++            com.wangzan101.mika.settings.TailnetSettings(settingsDir, com.wangzan101.mika.settings.KeystoreKeyCipher("mika-remote-tailnet")),
+             history, callPort, remoteCompanion)
+     }
+     val childRuns by lazy { FileChildRunStore(java.io.File(filesDir, "children-v3.json")) }
+diff --git a/app/src/main/java/com/wangzan101/mika/mcp/McpModes.kt b/app/src/main/java/com/wangzan101/mika/mcp/McpModes.kt
+index 2dbc2ce..3fdf6d9 100644
+--- a/app/src/main/java/com/wangzan101/mika/mcp/McpModes.kt
++++ b/app/src/main/java/com/wangzan101/mika/mcp/McpModes.kt
+@@ -19,9 +19,13 @@ object McpModes {
+ 
+     enum class Listen { Off, LoopbackOnly, PrivateNetworks }
+ 
+-    fun listen(network: Boolean, usb: Boolean): Listen = when {
++    /**
++     * [tailnet] 开着时也只需回环监听：内嵌 tsnet 节点把 tailnet 连接桥到 127.0.0.1，
++     * 对 HTTP 层来说和 USB 那条路一样。这样公网仍然进不来，也不必开「Wi-Fi 和私有网络」。
++     */
++    fun listen(network: Boolean, usb: Boolean, tailnet: Boolean = false): Listen = when {
+         network -> Listen.PrivateNetworks
+-        usb -> Listen.LoopbackOnly
++        usb || tailnet -> Listen.LoopbackOnly
+         else -> Listen.Off
+     }
+ 
+diff --git a/app/src/main/java/com/wangzan101/mika/mcp/McpRuntime.kt b/app/src/main/java/com/wangzan101/mika/mcp/McpRuntime.kt
+index 5a564de..41c983e 100644
+--- a/app/src/main/java/com/wangzan101/mika/mcp/McpRuntime.kt
++++ b/app/src/main/java/com/wangzan101/mika/mcp/McpRuntime.kt
+@@ -50,6 +50,7 @@ class McpRuntime(
+     private val context: Context, val settings: McpSettings, val usb: McpUsbSettings, private val tasks: RemoteTasks,
+     val device: AndroidDeviceAccess,
+     val relaySettings: RelaySettings,
++    val tailnetSettings: com.wangzan101.mika.settings.TailnetSettings? = null,
+     private val history: com.wangzan101.mika.core.remote.RemoteHistory? = null,
+     calls: com.wangzan101.mika.core.calls.PhoneCallPort? = null,
+     companion: com.wangzan101.mika.core.remote.RemoteCompanion? = null,
+@@ -78,8 +79,12 @@ class McpRuntime(
+         relayAccess.handle(req) { endpoints.handle(it, deviceAccess = relaySettings.config.value.deviceAccess, historyAccess = false) }
+     })
+     private val relayNetwork = RelayNetwork(context, relay::networkChanged)
++    /** 内嵌 Tailscale：不占系统 VpnService，和梯子互不影响。 */
++    private val tailnetRuntime = tailnetSettings?.let { com.wangzan101.mika.mcp.TailnetRuntime(context, it) }
++    val tailnetState get() = tailnetRuntime?.state
+     val relayState get() = relay.state
+-    private val active get() = listen() != McpModes.Listen.Off || relaySettings.config.value.enabled
++    private val tailnetOn: Boolean get() = tailnetSettings?.config?.value?.enabled == true
++    private val active get() = listen() != McpModes.Listen.Off || relaySettings.config.value.enabled || tailnetOn
+ 
+     /** 记录里那条任务对应的运行编号(有运行记录才有),用来打开运行过程。 */
+     fun runIdFor(taskId: String): String? = runCatching { (tasks as? RemoteTaskHub)?.rememberedRunId(taskId) }.getOrNull()
+@@ -113,7 +118,7 @@ class McpRuntime(
+         relaySettings.clear()
+     }
+ 
+-    fun listen(): McpModes.Listen = McpModes.listen(settings.enabled.value, usb.enabled.value)
++    fun listen(): McpModes.Listen = McpModes.listen(settings.enabled.value, usb.enabled.value, tailnetOn)
+ 
+     /** 设置页上局域网那种的开关。 */
+     fun setEnabled(on: Boolean) {
+@@ -127,6 +132,12 @@ class McpRuntime(
+         apply()
+     }
+ 
++    /** 设置页改了 tailnet 选项后调用：按新配置重连（或停掉），后台执行不阻塞 UI。 */
++    fun syncTailnet() {
++        val tn = tailnetRuntime ?: return
++        if (tailnetOn) tn.requestSync(settings.port) else tn.requestStop()
++    }
++
+     /** 换监听端口:存下、按新端口重写电脑上跑的脚本;有一种连接开着就重起服务按新端口重绑并重发连接信息。 */
+     fun setPort(port: Int) {
+         settings.setPort(port)
+@@ -174,12 +185,19 @@ class McpRuntime(
+             if (pairing != null) { relayNetwork.start(); relay.start(pairing) }
+             else { relayNetwork.stop(); relay.stop(); relaySettings.setEnabled(false) }
+         } else { relayNetwork.stop(); relay.stop() }
+-        return ok || remoteOn && relaySettings.config.value.enabled
++        // 内嵌 tailnet：监听起来之后把 tailnet 连接桥到本地端口；关掉就停节点。
++        val tn = tailnetRuntime
++        if (tn != null) {
++            // 不能阻塞：sync() 是从 McpService.onStartCommand 的主线程调进来的。
++            if (tailnetOn && ok) tn.requestSync(settings.port) else if (!tailnetOn) tn.requestStop()
++        }
++        return ok || remoteOn && relaySettings.config.value.enabled || tailnetOn
+     }
+ 
+     private fun startServer(want: McpModes.Listen): Boolean {
+         val network = want == McpModes.Listen.PrivateNetworks
+-        val h = RemoteHost(tasks, { if (settings.enabled.value) settings.token() else null }, settings.port, allowAllInterfaces = network,
++        // tailnet 走的是回环桥，令牌同样要对它放行（settings.enabled 只代表「Wi-Fi 和私有网络」那个开关）
++        val h = RemoteHost(tasks, { if (settings.enabled.value || tailnetOn) settings.token() else null }, settings.port, allowAllInterfaces = network,
+             serverVersion = BuildConfig.VERSION_NAME, onError = { Log.w(TAG, "computer access server error", it) },
+             loopbackToken = usb::token, device = device.access, endpoints = endpoints)
+         return try {
+diff --git a/app/src/main/java/com/wangzan101/mika/mcp/TailnetRuntime.kt b/app/src/main/java/com/wangzan101/mika/mcp/TailnetRuntime.kt
+new file mode 100644
+index 0000000..2f5585d
+--- /dev/null
++++ b/app/src/main/java/com/wangzan101/mika/mcp/TailnetRuntime.kt
+@@ -0,0 +1,183 @@
++package com.wangzan101.mika.mcp
++
++import android.content.Context
++import android.util.Log
++import com.wangzan101.mika.settings.TailnetConfig
++import com.wangzan101.mika.settings.TailnetSettings
++import kotlinx.coroutines.CoroutineScope
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.SupervisorJob
++import kotlinx.coroutines.delay
++import kotlinx.coroutines.launch
++import kotlinx.coroutines.withContext
++import kotlinx.coroutines.flow.MutableStateFlow
++import kotlinx.coroutines.flow.StateFlow
++import kotlinx.coroutines.flow.asStateFlow
++import java.io.File
++import java.util.concurrent.atomic.AtomicBoolean
++
++/**
++ * 内嵌 Tailscale 节点（tsnet 用户态 netstack）。
++ *
++ * 为什么这样接：Mika 的「电脑连接」是本地 MiniHttpServer + 私网地址白名单，
++ * 公网一律拒。把 tsnet 节点跑在进程内（不建 TUN、不占 VpnService），再让它监听
++ * tailnet 端口、把每条连接桥到 127.0.0.1:本地端口 —— 对 HTTP 层来说请求就是从
++ * 回环来的，白名单天然通过；同时因为没碰系统 VPN 槽位，用户开着的梯子照常工作。
++ *
++ * 注意：AAR 里只有 arm64-v8a 的 libgojni.so，其他 ABI 上启动会抛 UnsatisfiedLinkError，
++ * 这里全部包在 runCatching 里并把状态报成 unsupported，不影响 App 其余功能。
++ */
++class TailnetRuntime(private val context: Context, private val settings: TailnetSettings) {
++    private val _state: MutableStateFlow<TailnetState> = MutableStateFlow(TailnetState.Off)
++    val state: StateFlow<TailnetState> = _state.asStateFlow()
++
++    @Volatile private var node: tailnet.Node? = null
++    private val busy = AtomicBoolean(false)
++
++    /** 自己的后台作用域：tsnet 起节点要几秒，绝不能跑在调用方线程上（McpService 在主线程调 sync）。 */
++    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
++
++    private val stateDir: File get() = File(context.filesDir, "tailnet")
++
++    /** 起节点并把连接桥到 [localPort]（也就是 Mika 自己的监听端口）。 */
++    suspend fun start(localPort: Int): Boolean = withContext(Dispatchers.IO) {
++        if (!busy.compareAndSet(false, true)) return@withContext node != null
++        try {
++            stopInternal()
++            val cfg = settings.config.value
++            if (!cfg.enabled) { _state.value = TailnetState.Off; return@withContext false }
++            _state.value = TailnetState.Starting
++            val key = settings.authKey().orEmpty()
++            val n = tailnet.Tailnet.start(stateDir.absolutePath, cfg.hostname, key)
++            val ip = runCatching { n.ip() }.getOrNull()
++            val login = runCatching { n.loginURL() }.getOrNull()
++            if (ip.isNullOrBlank() && !login.isNullOrBlank()) {
++                // 没有登录密钥时 tsnet 会给授权链接；把链接交给 UI，等人点完。
++                node = n
++                settings.reportRuntime(false, null)
++                _state.value = TailnetState.LoginRequired(login)
++                // 人在浏览器里点完「批准」后节点自己会转成 Running，但没有任何回调会通知我们。
++                // 不轮询的话界面会永远停在「等待登录」、桥接也永远不建立，电脑侧连不上。
++                scope.launch { awaitLoginThenBridge(n, localPort) }
++                return@withContext false
++            }
++            if (ip.isNullOrBlank()) {
++                // 还没 running 也还没链接：可能节点刚起，交给轮询等它出来。
++                node = n
++                settings.reportRuntime(false, null)
++                _state.value = TailnetState.Starting
++                scope.launch { awaitLoginThenBridge(n, localPort) }
++                return@withContext false
++            }
++            n.bridgeToLocal(PORT.toLong(), localPort.toLong())
++            node = n
++            settings.reportRuntime(true, ip)
++            _state.value = TailnetState.Online(ip.orEmpty())
++            true
++        } catch (e: Throwable) {
++            Log.w(TAG, "tailnet start failed", e)
++            stopInternal()
++            _state.value = if (e is UnsatisfiedLinkError || e is NoClassDefFoundError) TailnetState.Unsupported
++            else TailnetState.Failed(e.message ?: e::class.java.simpleName)
++            false
++        } finally {
++            busy.set(false)
++        }
++    }
++
++    suspend fun stop() = withContext(Dispatchers.IO) { stopInternal(); _state.value = TailnetState.Off }
++
++    /**
++     * 等节点从「等登录 / 启动中」变成 Running，然后建桥。
++     *
++     * tsnet 没有把「人已批准」这件事通知回 Kotlin 的回调，只能在 IO 线程上短轮询。
++     * 不这么做的话：链接点完、tailnet 里已经能看到这个节点，但 App 里一直是「等待登录」，
++     * 桥接端口也不会存在，电脑侧怎么连都是拒绝——这是最容易误判成「连不上」的一环。
++     */
++    private suspend fun awaitLoginThenBridge(n: tailnet.Node, localPort: Int) {
++        repeat(LOGIN_POLL_TRIES) {
++            delay(LOGIN_POLL_MS)
++            if (node !== n) return  // 被 stop/重启了，别再碰旧节点
++            val ip = runCatching { n.ip() }.getOrNull()
++            if (!ip.isNullOrBlank()) {
++                runCatching { n.bridgeToLocal(PORT.toLong(), localPort.toLong()) }
++                    .onFailure { Log.w(TAG, "tailnet bridge failed", it) }
++                settings.reportRuntime(true, ip)
++                _state.value = TailnetState.Online(ip)
++                return
++            }
++            // 链接可能在起节点之后才生成，补一次给 UI。
++            val login = runCatching { n.loginURL() }.getOrNull()
++            if (!login.isNullOrBlank() && _state.value !is TailnetState.Online) {
++                _state.value = TailnetState.LoginRequired(login)
++            }
++        }
++        Log.w(TAG, "tailnet still not running after ${LOGIN_POLL_TRIES * LOGIN_POLL_MS / 1000}s")
++    }
++
++    private fun stopInternal() {
++        runCatching { node?.stop() }.onFailure { Log.w(TAG, "tailnet stop", it) }
++        node = null
++        settings.reportRuntime(false, null)
++    }
++
++    /** 非挂起版本：从 McpService 的主线程调用，真正的活丢到 IO 线程，立刻返回。 */
++    fun requestSync(localPort: Int) {
++        scope.launch { runCatching { sync(localPort) }.onFailure { Log.w(TAG, "tailnet sync failed", it) } }
++    }
++
++    /** 非挂起版本：停节点。 */
++    fun requestStop() {
++        scope.launch { runCatching { stop() }.onFailure { Log.w(TAG, "tailnet stop failed", it) } }
++    }
++
++    /** 改了设置就按新配置重来一次；没开就只关。 */
++    suspend fun sync(localPort: Int): Boolean {
++        val cfg = settings.config.value
++        if (!cfg.enabled) { stop(); return false }
++        // 已经连上且 IP 没变就不重来，避免每次页面刷新都重连
++        val cur = node
++        if (cur != null) {
++            val ip = runCatching { cur.ip() }.getOrNull()
++            if (!ip.isNullOrBlank()) return true
++            // 节点在等授权：绝不能重启，否则状态目录里的待批 key 被换掉，
++            // 用户刚在浏览器里点的那次批准就白费了（表现是「点了批准却一直不连上」）。
++            return false
++        }
++        return start(localPort)
++    }
++
++    /** 供 UI 直接读取，避免在 Compose 里碰 Go 对象。 */
++    fun current(): TailnetConfig = settings.config.value
++
++    companion object {
++        private const val TAG = "MikaTailnet"
++
++        /** tailnet 侧的监听端口。和本地端口不必相同，但用同一个值更省心。 */
++        const val PORT = 8765
++
++        /** 等登录授权的轮询节奏：最多 10 分钟（用户可能要在另一台设备上登录/批准）。 */
++        private const val LOGIN_POLL_MS = 3000L
++        private const val LOGIN_POLL_TRIES = 200
++
++        /**
++         * 当前 CPU ABI 是否在 AAR 的打包范围内（arm64-v8a 与 x86_64）。
++         * 更细的判据是 nativeLibraryDir 里有没有 libgojni.so，但那需要 Context，
++         * 这里保持无参，真正缺库时 start() 会把 UnsatisfiedLinkError 收成 Unsupported。
++         */
++        fun supported(): Boolean {
++            val abi = android.os.Build.SUPPORTED_ABIS.firstOrNull()
++            return abi == "arm64-v8a" || abi == "x86_64"
++        }
++    }
++}
++
++sealed interface TailnetState {
++    data object Off : TailnetState
++    data object Starting : TailnetState
++    data class Online(val ip: String) : TailnetState
++    /** 需要人去浏览器/手机上完成 tailnet 登录，链接只显示一次不落盘。 */
++    data class LoginRequired(val url: String) : TailnetState
++    data object Unsupported : TailnetState
++    data class Failed(val message: String) : TailnetState
++}
+diff --git a/app/src/main/java/com/wangzan101/mika/mcp/ui/McpScreen.kt b/app/src/main/java/com/wangzan101/mika/mcp/ui/McpScreen.kt
+index 8476d0b..6466316 100644
+--- a/app/src/main/java/com/wangzan101/mika/mcp/ui/McpScreen.kt
++++ b/app/src/main/java/com/wangzan101/mika/mcp/ui/McpScreen.kt
+@@ -38,6 +38,7 @@ import com.wangzan101.mika.mcp.McpServerState
+ import com.wangzan101.mika.memory.ui.Link
+ import com.wangzan101.mika.settings.McpSettings
+ import com.wangzan101.mika.settings.ui.RelaySection
++import com.wangzan101.mika.settings.ui.TailnetSection
+ import com.wangzan101.mika.settings.ui.SettingsFocusKey
+ import com.wangzan101.mika.task.TaskService
+ import com.wangzan101.mika.ui.components.ButtonKind
+@@ -80,16 +81,20 @@ fun McpScreen(runtime: McpRuntime, onBack: () -> Unit, onOpenRun: ((String) -> U
+     val usbOn by runtime.usb.enabled.collectAsState()
+     val relayConfig by runtime.relaySettings.config.collectAsState()
+     val relayState by runtime.relayState.collectAsState()
++    val tailnetConfig by (runtime.tailnetSettings?.config ?: remember {
++        kotlinx.coroutines.flow.MutableStateFlow(com.wangzan101.mika.settings.TailnetConfig())
++    }).collectAsState()
+     val usbCommand = remember { runtime.usbCommand() }
+     val state by runtime.state.collectAsState()
+     var addresses by remember { mutableStateOf<List<String>>(emptyList()) }
+     var activity by remember { mutableStateOf(RemoteActivity()) }
+     var token by remember { mutableStateOf<String?>(null) }
+     var confirmRegenerate by remember { mutableStateOf(false) }
+-    LaunchedEffect(enabled, usbOn, relayConfig.enabled, relayConfig.paired) {
+-        token = if (enabled || relayConfig.paired) withContext(Dispatchers.IO) { runCatching { runtime.settings.token() }.getOrNull() } else null
++    LaunchedEffect(enabled, usbOn, relayConfig.enabled, relayConfig.paired, tailnetConfig.enabled) {
++        val anyOn = enabled || usbOn || relayConfig.enabled || tailnetConfig.enabled
++        token = if (enabled || relayConfig.paired || tailnetConfig.enabled) withContext(Dispatchers.IO) { runCatching { runtime.settings.token() }.getOrNull() } else null
+         if (!enabled) addresses = emptyList()
+-        if (!enabled && !usbOn && !relayConfig.enabled) { activity = RemoteActivity(); return@LaunchedEffect }
++        if (!anyOn) { activity = RemoteActivity(); return@LaunchedEffect }
+         while (true) {
+             if (enabled) addresses = withContext(Dispatchers.IO) { McpRuntime.addresses() }
+             activity = runtime.activity
+@@ -98,7 +103,8 @@ fun McpScreen(runtime: McpRuntime, onBack: () -> Unit, onOpenRun: ((String) -> U
+     }
+     ComputerAccessPage(
+         ComputerAccessUi(state, enabled, usbOn, (state as? McpServerState.Listening)?.port ?: runtime.settings.port,
+-            activity, addresses, token, usbCommand, relayConfig.enabled, relayState),
++            activity, addresses, token, usbCommand, relayConfig.enabled, relayState,
++            tailnetEnabled = tailnetConfig.enabled, tailnetIp = tailnetConfig.ip),
+         onBack, runtime::setUsbEnabled, runtime::setEnabled,
+         onPortChange = runtime::setPort,
+         onCopy = { copy(context, it) }, onRegenerate = { confirmRegenerate = true },
+@@ -128,7 +134,10 @@ fun McpScreen(runtime: McpRuntime, onBack: () -> Unit, onOpenRun: ((String) -> U
+             }
+             DeviceAccessSection(runtime.device.settings)
+         },
+-        relayGuide = { mcp -> RelaySection(runtime, mcp) { copy(context, it) } },
++        relayGuide = { mcp ->
++            RelaySection(runtime, mcp) { copy(context, it) }
++            if (runtime.tailnetSettings != null) TailnetSection(runtime) { copy(context, it) }
++        },
+         onOpenLog = { showLog = true },
+     )
+     if (confirmRegenerate) MikaDialog(
+@@ -152,6 +161,8 @@ internal data class ComputerAccessUi(
+     val usbCommand: String,
+     val relayEnabled: Boolean = false,
+     val relayState: RelayState = RelayState.Off,
++    val tailnetEnabled: Boolean = false,
++    val tailnetIp: String? = null,
+ )
+ 
+ @Composable
+@@ -273,8 +284,9 @@ private fun PortDialog(current: Int, onPick: (Int) -> Unit, onDismiss: () -> Uni
+ 
+ @Composable
+ private fun ConnectionStatus(ui: ComputerAccessUi) {
+-    val enabled = ui.networkEnabled || ui.usbEnabled || ui.relayEnabled
+-    val reachable = ui.server is McpServerState.Listening || ui.relayState == RelayState.Online
++    val enabled = ui.networkEnabled || ui.usbEnabled || ui.relayEnabled || ui.tailnetEnabled
++    val reachable = ui.server is McpServerState.Listening || ui.relayState == RelayState.Online ||
++        (ui.tailnetEnabled && ui.tailnetIp != null)
+     val received = enabled && reachable && ui.activity.lastRequestAtMs != null
+     val onlyRelay = ui.relayEnabled && !ui.networkEnabled && !ui.usbEnabled
+     val failure = (ui.server as? McpServerState.Failed)?.takeIf { !onlyRelay || ui.relayState == RelayState.Off }
+diff --git a/app/src/main/java/com/wangzan101/mika/settings/TailnetSettings.kt b/app/src/main/java/com/wangzan101/mika/settings/TailnetSettings.kt
+new file mode 100644
+index 0000000..5627c1e
+--- /dev/null
++++ b/app/src/main/java/com/wangzan101/mika/settings/TailnetSettings.kt
+@@ -0,0 +1,100 @@
++package com.wangzan101.mika.settings
++
++import com.wangzan101.mika.core.workspace.AtomicFiles
++import kotlinx.coroutines.flow.MutableStateFlow
++import kotlinx.coroutines.flow.asStateFlow
++import kotlinx.serialization.json.Json
++import kotlinx.serialization.json.JsonObject
++import kotlinx.serialization.json.JsonPrimitive
++import kotlinx.serialization.json.booleanOrNull
++import kotlinx.serialization.json.buildJsonObject
++import kotlinx.serialization.json.put
++import java.io.File
++
++/**
++ * 内嵌 Tailscale（tsnet 用户态）的设置：开关、节点名、登录密钥。
++ *
++ * 和「远程网关」是两条互不相干的路：网关是手机主动连别人的服务器，这里是手机成为
++ * 自己 tailnet 里的一个节点，电脑侧按 100.x 地址直连。两者都不占 Android 的 VpnService
++ * 槽位，所以不影响系统里已经开着的梯子。
++ *
++ * [authKey] 用和访问令牌同一套 [KeyCipher] 加密后落盘；读不懂即当没配。
++ */
++data class TailnetConfig(
++    val enabled: Boolean = false,
++    val hostname: String = DEFAULT_HOSTNAME,
++    val hasKey: Boolean = false,
++    /** 本次进程内是否成功连上（不持久化）。 */
++    val connected: Boolean = false,
++    val ip: String? = null,
++) {
++    companion object { const val DEFAULT_HOSTNAME = "mika-phone" }
++}
++
++class TailnetSettings(private val dir: File, private val cipher: KeyCipher) {
++    private val file = File(dir, "tailnet.json")
++    private val keyFile = File(dir, "tailnet-authkey.bin")
++    private val mutable = MutableStateFlow(load())
++    val config = mutable.asStateFlow()
++
++    private fun load(): TailnetConfig {
++        val o = runCatching { Json.parseToJsonElement(file.readText()) as? JsonObject }.getOrNull() ?: return TailnetConfig()
++        return TailnetConfig(
++            enabled = (o["enabled"] as? JsonPrimitive)?.booleanOrNull == true,
++            hostname = (o["hostname"] as? JsonPrimitive)?.content?.takeIf { it.matches(Regex("[A-Za-z0-9-]{1,63}")) }
++                ?: TailnetConfig.DEFAULT_HOSTNAME,
++            hasKey = keyFile.exists() && keyFile.length() > 0,
++        )
++    }
++
++    @Synchronized fun setEnabled(on: Boolean) { persist(mutable.value.copy(enabled = on)) }
++
++    @Synchronized fun setHostname(name: String) {
++        val clean = name.trim().filter { it.isLetterOrDigit() || it == '-' }.take(63)
++        if (clean.isEmpty()) return
++        persist(mutable.value.copy(hostname = clean))
++    }
++
++    /** 存登录密钥（tskey-auth-…）。传空串等于删除。密钥不参与 state 流。 */
++    @Synchronized fun setAuthKey(key: String) {
++        val clean = key.trim()
++        dir.mkdirs()
++        if (clean.isEmpty()) {
++            keyFile.delete()
++        } else {
++            val bytes = clean.toByteArray(Charsets.UTF_8)
++            val tmp = File(dir, keyFile.name + ".tmp")
++            try {
++                AtomicFiles.write(keyFile, cipher.encrypt(bytes), durable = false, temp = tmp)
++            } finally {
++                bytes.fill(0); tmp.delete()
++            }
++        }
++        persist(mutable.value.copy(hasKey = keyFile.exists() && keyFile.length() > 0))
++    }
++
++    /** 取出明文密钥供 tsnet 使用；调用方用完不保留。 */
++    @Synchronized fun authKey(): String? = runCatching {
++        if (!keyFile.exists()) return null
++        val bytes = cipher.decrypt(keyFile.readBytes())
++        try { bytes.toString(Charsets.UTF_8) } finally { bytes.fill(0) }
++    }.getOrNull()?.takeIf { it.isNotBlank() }
++
++    /** 只改运行期状态，不落盘（IP / 连上没）。 */
++    fun reportRuntime(connected: Boolean, ip: String?) {
++        mutable.value = mutable.value.copy(connected = connected, ip = ip)
++    }
++
++    private fun persist(next: TailnetConfig) {
++        dir.mkdirs()
++        val o = buildJsonObject {
++            put("enabled", next.enabled); put("hostname", next.hostname)
++        }
++        val bytes = o.toString().toByteArray(Charsets.UTF_8)
++        val tmp = File(dir, file.name + ".tmp")
++        try {
++            AtomicFiles.write(file, bytes, durable = false, temp = tmp)
++            mutable.value = next.copy(connected = mutable.value.connected, ip = mutable.value.ip)
++        } finally { bytes.fill(0); tmp.delete() }
++    }
++}
+diff --git a/app/src/main/java/com/wangzan101/mika/settings/ui/TailnetSection.kt b/app/src/main/java/com/wangzan101/mika/settings/ui/TailnetSection.kt
+new file mode 100644
+index 0000000..120a287
+--- /dev/null
++++ b/app/src/main/java/com/wangzan101/mika/settings/ui/TailnetSection.kt
+@@ -0,0 +1,146 @@
++package com.wangzan101.mika.settings.ui
++
++import androidx.compose.material3.Text
++import androidx.compose.runtime.Composable
++import androidx.compose.runtime.collectAsState
++import androidx.compose.runtime.getValue
++import androidx.compose.runtime.mutableStateOf
++import androidx.compose.runtime.remember
++import androidx.compose.runtime.rememberCoroutineScope
++import androidx.compose.runtime.setValue
++import androidx.compose.ui.Modifier
++import androidx.compose.ui.platform.LocalContext
++import androidx.compose.ui.platform.testTag
++import androidx.compose.ui.res.stringResource
++import androidx.compose.ui.text.input.KeyboardType
++import com.wangzan101.mika.R
++import com.wangzan101.mika.mcp.McpRuntime
++import com.wangzan101.mika.mcp.TailnetRuntime
++import com.wangzan101.mika.mcp.TailnetState
++import com.wangzan101.mika.settings.TailnetConfig
++import com.wangzan101.mika.ui.components.ButtonKind
++import com.wangzan101.mika.ui.components.ButtonSize
++import com.wangzan101.mika.ui.components.FooterNote
++import com.wangzan101.mika.ui.components.GroupCard
++import com.wangzan101.mika.ui.components.InputRow
++import com.wangzan101.mika.ui.components.ListRow
++import com.wangzan101.mika.ui.components.MikaButton
++import com.wangzan101.mika.ui.components.MikaSwitch
++import com.wangzan101.mika.ui.components.RowActions
++import com.wangzan101.mika.ui.theme.MikaIcons
++import com.wangzan101.mika.mcp.ui.CommandText
++import kotlinx.coroutines.launch
++
++/**
++ * 内嵌 Tailscale 的设置块。
++ *
++ * 和「远程网关」并列的第三条远程路子：不起系统 VPN、不占 VpnService，所以和用户
++ * 自己开着的梯子互不影响；连上后电脑侧按 100.x 地址直连 /mcp。
++ */
++@Composable
++internal fun TailnetSection(runtime: McpRuntime, onCopy: (String) -> Unit) {
++    val settings = runtime.tailnetSettings ?: return
++    val config by settings.config.collectAsState()
++    val state by (runtime.tailnetState ?: remember { kotlinx.coroutines.flow.MutableStateFlow<TailnetState>(TailnetState.Off) })
++        .collectAsState()
++    val scope = rememberCoroutineScope()
++    val context = LocalContext.current
++    var hostname by remember(config.hostname) { mutableStateOf(config.hostname) }
++    var authKey by remember { mutableStateOf("") }
++    var saved by remember { mutableStateOf(false) }
++
++    // 真的在系统浏览器里打开授权链接：原来只是复制到剪贴板，按钮叫「打开登录链接」却不打开，
++    // 而且开在 Mika 内嵌浏览器里往往没有已登录的 tailscale 会话，反而更难授权完成。
++    val openLogin: (String) -> Unit = remember(context) { { url ->
++        runCatching {
++            context.startActivity(
++                android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url))
++                    .addCategory(android.content.Intent.CATEGORY_BROWSABLE)
++                    .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK),
++            )
++        }
++    } }
++
++    fun save(name: String, key: String) {
++        scope.launch {
++            settings.setHostname(name)
++            if (key.isNotBlank()) settings.setAuthKey(key)
++            saved = true
++        }
++    }
++
++    TailnetControls(
++        config = config, state = state,
++        supported = TailnetRuntime.supported(),
++        hostname = hostname, authKey = authKey, saved = saved,
++        onHostname = { hostname = it.take(63) },
++        onAuthKey = { authKey = it; saved = false },
++        onSave = { save(hostname, authKey); authKey = "" },
++        onEnabled = { on ->
++            settings.setEnabled(on)
++            runtime.ensureRunning()
++            runtime.syncTailnet()
++        },
++        onCopyAddress = {
++            config.ip?.let { onCopy("http://$it:${TailnetRuntime.PORT}/mcp") }
++        },
++        onOpenLogin = { url -> openLogin(url) },
++    )
++}
++
++@Composable
++internal fun TailnetControls(
++    config: TailnetConfig,
++    state: TailnetState,
++    supported: Boolean,
++    hostname: String,
++    authKey: String,
++    saved: Boolean,
++    onHostname: (String) -> Unit,
++    onAuthKey: (String) -> Unit,
++    onSave: () -> Unit,
++    onEnabled: (Boolean) -> Unit,
++    onCopyAddress: () -> Unit,
++    onOpenLogin: (String) -> Unit,
++) {
++    val status = when (state) {
++        is TailnetState.Off -> stringResource(R.string.tailnet_status_off)
++        is TailnetState.Starting -> stringResource(R.string.tailnet_status_starting)
++        is TailnetState.Online -> stringResource(R.string.tailnet_status_online, state.ip)
++        is TailnetState.LoginRequired -> stringResource(R.string.tailnet_status_login)
++        is TailnetState.Unsupported -> stringResource(R.string.tailnet_status_unsupported)
++        is TailnetState.Failed -> stringResource(R.string.tailnet_status_failed, state.message)
++    }
++    GroupCard {
++        ListRow(MikaIcons.Link, stringResource(R.string.tailnet_enable), status + " · " + stringResource(R.string.tailnet_enable_sub),
++            first = true) {
++            MikaSwitch(config.enabled, onEnabled, Modifier.testTag("tailnet-enabled"), enabled = supported)
++        }
++        InputRow(stringResource(R.string.tailnet_hostname), hostname, onHostname,
++            stringResource(R.string.tailnet_hostname_hint), modifier = Modifier.testTag("tailnet-hostname"))
++        InputRow(stringResource(R.string.tailnet_authkey), authKey, onAuthKey,
++            stringResource(if (config.hasKey) R.string.tailnet_authkey_saved else R.string.tailnet_authkey_hint),
++            secret = true, keyboard = KeyboardType.Password, modifier = Modifier.testTag("tailnet-authkey"))
++        RowActions {
++            MikaButton(stringResource(R.string.tailnet_save), onSave, size = ButtonSize.Small,
++                enabled = hostname.isNotBlank() && (authKey.isNotBlank() || config.hasKey),
++                modifier = Modifier.testTag("tailnet-save"))
++        }
++        if (saved) FooterNote(stringResource(R.string.tailnet_authkey_saved))
++        config.ip?.let { ip ->
++            ListRow(MikaIcons.Check, stringResource(R.string.tailnet_address), ip)
++            RowActions {
++                MikaButton(stringResource(R.string.tailnet_copy_address), onCopyAddress, kind = ButtonKind.Tonal, size = ButtonSize.Small)
++            }
++            CommandText("http://$ip:${TailnetRuntime.PORT}/mcp")
++        }
++        if (state is TailnetState.LoginRequired) {
++            RowActions {
++                MikaButton(stringResource(R.string.tailnet_login), { onOpenLogin(state.url) }, kind = ButtonKind.Tonal, size = ButtonSize.Small)
++            }
++            CommandText(state.url)
++        }
++    }
++    if (!supported) FooterNote(stringResource(R.string.tailnet_status_unsupported))
++    FooterNote(stringResource(R.string.tailnet_intro))
++}
+diff --git a/app/src/main/res/values-ar/strings_tailnet.xml b/app/src/main/res/values-ar/strings_tailnet.xml
+new file mode 100644
+index 0000000..50675d2
+--- /dev/null
++++ b/app/src/main/res/values-ar/strings_tailnet.xml
+@@ -0,0 +1,25 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!-- 内嵌 Tailscale（tsnet 用户态）的连接页文案。只在 values/ 与 values-zh/ 提供，
++     其余语言回落英文，不阻塞构建。 -->
++<resources>
++    <string name="tailnet_title">Tailnet (embedded)</string>
++    <string name="tailnet_sub">Run a Tailscale node inside Mika. No system VPN slot is used, so your own VPN keeps working.</string>
++    <string name="tailnet_enable">Enable Tailnet</string>
++    <string name="tailnet_enable_sub">Accepts connections from your tailnet only; the phone stays unreachable from the public internet.</string>
++    <string name="tailnet_hostname">Node name</string>
++    <string name="tailnet_hostname_hint">Shows up as this name in your tailnet</string>
++    <string name="tailnet_authkey">Auth key</string>
++    <string name="tailnet_authkey_hint">tskey-auth-… (leave empty to log in with a link)</string>
++    <string name="tailnet_authkey_saved">A key is saved. Enter a new one to replace it.</string>
++    <string name="tailnet_address">Tailnet address</string>
++    <string name="tailnet_copy_address">Copy address</string>
++    <string name="tailnet_login">Open login link</string>
++    <string name="tailnet_save">Save</string>
++    <string name="tailnet_status_off">Off</string>
++    <string name="tailnet_status_starting">Connecting…</string>
++    <string name="tailnet_status_online">Connected: %1$s</string>
++    <string name="tailnet_status_login">Waiting for login</string>
++    <string name="tailnet_status_unsupported">This build has no arm64 Tailnet library</string>
++    <string name="tailnet_status_failed">Failed: %1$s</string>
++    <string name="tailnet_intro">Mika joins your tailnet as its own node and listens there. Add the address above as a Streamable HTTP MCP server (path /mcp) with the access token from the MCP section.</string>
++</resources>
+diff --git a/app/src/main/res/values-b+zh+Hant/strings_tailnet.xml b/app/src/main/res/values-b+zh+Hant/strings_tailnet.xml
+new file mode 100644
+index 0000000..31740aa
+--- /dev/null
++++ b/app/src/main/res/values-b+zh+Hant/strings_tailnet.xml
+@@ -0,0 +1,23 @@
++<?xml version="1.0" encoding="utf-8"?>
++<resources>
++    <string name="tailnet_title">Tailnet（內嵌）</string>
++    <string name="tailnet_sub">在 Mika 裡跑一個 Tailscale 節點。不佔系統 VPN 槽位，你自己開的梯子照常運作。</string>
++    <string name="tailnet_enable">啟用 Tailnet</string>
++    <string name="tailnet_enable_sub">只接受你 tailnet 裡的連線；手機對公網仍然不可達。</string>
++    <string name="tailnet_hostname">節點名</string>
++    <string name="tailnet_hostname_hint">在 tailnet 裡顯示為這個名字</string>
++    <string name="tailnet_authkey">登入金鑰</string>
++    <string name="tailnet_authkey_hint">tskey-auth-…（留空則用連結登入）</string>
++    <string name="tailnet_authkey_saved">已儲存金鑰。要換就填新的覆蓋。</string>
++    <string name="tailnet_address">Tailnet 位址</string>
++    <string name="tailnet_copy_address">複製位址</string>
++    <string name="tailnet_login">開啟登入連結</string>
++    <string name="tailnet_save">儲存</string>
++    <string name="tailnet_status_off">已關閉</string>
++    <string name="tailnet_status_starting">正在連線…</string>
++    <string name="tailnet_status_online">已連線：%1$s</string>
++    <string name="tailnet_status_login">等待登入</string>
++    <string name="tailnet_status_unsupported">這個建置沒帶 arm64 的 Tailnet 函式庫</string>
++    <string name="tailnet_status_failed">失敗：%1$s</string>
++    <string name="tailnet_intro">Mika 作為獨立節點加入你的 tailnet 並在其中監聽。把上面的位址加成 Streamable HTTP MCP 伺服器（路徑 /mcp），金鑰用 MCP 頁裡的存取金鑰。</string>
++</resources>
+diff --git a/app/src/main/res/values-es/strings_tailnet.xml b/app/src/main/res/values-es/strings_tailnet.xml
+new file mode 100644
+index 0000000..50675d2
+--- /dev/null
++++ b/app/src/main/res/values-es/strings_tailnet.xml
+@@ -0,0 +1,25 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!-- 内嵌 Tailscale（tsnet 用户态）的连接页文案。只在 values/ 与 values-zh/ 提供，
++     其余语言回落英文，不阻塞构建。 -->
++<resources>
++    <string name="tailnet_title">Tailnet (embedded)</string>
++    <string name="tailnet_sub">Run a Tailscale node inside Mika. No system VPN slot is used, so your own VPN keeps working.</string>
++    <string name="tailnet_enable">Enable Tailnet</string>
++    <string name="tailnet_enable_sub">Accepts connections from your tailnet only; the phone stays unreachable from the public internet.</string>
++    <string name="tailnet_hostname">Node name</string>
++    <string name="tailnet_hostname_hint">Shows up as this name in your tailnet</string>
++    <string name="tailnet_authkey">Auth key</string>
++    <string name="tailnet_authkey_hint">tskey-auth-… (leave empty to log in with a link)</string>
++    <string name="tailnet_authkey_saved">A key is saved. Enter a new one to replace it.</string>
++    <string name="tailnet_address">Tailnet address</string>
++    <string name="tailnet_copy_address">Copy address</string>
++    <string name="tailnet_login">Open login link</string>
++    <string name="tailnet_save">Save</string>
++    <string name="tailnet_status_off">Off</string>
++    <string name="tailnet_status_starting">Connecting…</string>
++    <string name="tailnet_status_online">Connected: %1$s</string>
++    <string name="tailnet_status_login">Waiting for login</string>
++    <string name="tailnet_status_unsupported">This build has no arm64 Tailnet library</string>
++    <string name="tailnet_status_failed">Failed: %1$s</string>
++    <string name="tailnet_intro">Mika joins your tailnet as its own node and listens there. Add the address above as a Streamable HTTP MCP server (path /mcp) with the access token from the MCP section.</string>
++</resources>
+diff --git a/app/src/main/res/values-fa/strings_tailnet.xml b/app/src/main/res/values-fa/strings_tailnet.xml
+new file mode 100644
+index 0000000..50675d2
+--- /dev/null
++++ b/app/src/main/res/values-fa/strings_tailnet.xml
+@@ -0,0 +1,25 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!-- 内嵌 Tailscale（tsnet 用户态）的连接页文案。只在 values/ 与 values-zh/ 提供，
++     其余语言回落英文，不阻塞构建。 -->
++<resources>
++    <string name="tailnet_title">Tailnet (embedded)</string>
++    <string name="tailnet_sub">Run a Tailscale node inside Mika. No system VPN slot is used, so your own VPN keeps working.</string>
++    <string name="tailnet_enable">Enable Tailnet</string>
++    <string name="tailnet_enable_sub">Accepts connections from your tailnet only; the phone stays unreachable from the public internet.</string>
++    <string name="tailnet_hostname">Node name</string>
++    <string name="tailnet_hostname_hint">Shows up as this name in your tailnet</string>
++    <string name="tailnet_authkey">Auth key</string>
++    <string name="tailnet_authkey_hint">tskey-auth-… (leave empty to log in with a link)</string>
++    <string name="tailnet_authkey_saved">A key is saved. Enter a new one to replace it.</string>
++    <string name="tailnet_address">Tailnet address</string>
++    <string name="tailnet_copy_address">Copy address</string>
++    <string name="tailnet_login">Open login link</string>
++    <string name="tailnet_save">Save</string>
++    <string name="tailnet_status_off">Off</string>
++    <string name="tailnet_status_starting">Connecting…</string>
++    <string name="tailnet_status_online">Connected: %1$s</string>
++    <string name="tailnet_status_login">Waiting for login</string>
++    <string name="tailnet_status_unsupported">This build has no arm64 Tailnet library</string>
++    <string name="tailnet_status_failed">Failed: %1$s</string>
++    <string name="tailnet_intro">Mika joins your tailnet as its own node and listens there. Add the address above as a Streamable HTTP MCP server (path /mcp) with the access token from the MCP section.</string>
++</resources>
+diff --git a/app/src/main/res/values-in/strings_tailnet.xml b/app/src/main/res/values-in/strings_tailnet.xml
+new file mode 100644
+index 0000000..50675d2
+--- /dev/null
++++ b/app/src/main/res/values-in/strings_tailnet.xml
+@@ -0,0 +1,25 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!-- 内嵌 Tailscale（tsnet 用户态）的连接页文案。只在 values/ 与 values-zh/ 提供，
++     其余语言回落英文，不阻塞构建。 -->
++<resources>
++    <string name="tailnet_title">Tailnet (embedded)</string>
++    <string name="tailnet_sub">Run a Tailscale node inside Mika. No system VPN slot is used, so your own VPN keeps working.</string>
++    <string name="tailnet_enable">Enable Tailnet</string>
++    <string name="tailnet_enable_sub">Accepts connections from your tailnet only; the phone stays unreachable from the public internet.</string>
++    <string name="tailnet_hostname">Node name</string>
++    <string name="tailnet_hostname_hint">Shows up as this name in your tailnet</string>
++    <string name="tailnet_authkey">Auth key</string>
++    <string name="tailnet_authkey_hint">tskey-auth-… (leave empty to log in with a link)</string>
++    <string name="tailnet_authkey_saved">A key is saved. Enter a new one to replace it.</string>
++    <string name="tailnet_address">Tailnet address</string>
++    <string name="tailnet_copy_address">Copy address</string>
++    <string name="tailnet_login">Open login link</string>
++    <string name="tailnet_save">Save</string>
++    <string name="tailnet_status_off">Off</string>
++    <string name="tailnet_status_starting">Connecting…</string>
++    <string name="tailnet_status_online">Connected: %1$s</string>
++    <string name="tailnet_status_login">Waiting for login</string>
++    <string name="tailnet_status_unsupported">This build has no arm64 Tailnet library</string>
++    <string name="tailnet_status_failed">Failed: %1$s</string>
++    <string name="tailnet_intro">Mika joins your tailnet as its own node and listens there. Add the address above as a Streamable HTTP MCP server (path /mcp) with the access token from the MCP section.</string>
++</resources>
+diff --git a/app/src/main/res/values-ja/strings_tailnet.xml b/app/src/main/res/values-ja/strings_tailnet.xml
+new file mode 100644
+index 0000000..50675d2
+--- /dev/null
++++ b/app/src/main/res/values-ja/strings_tailnet.xml
+@@ -0,0 +1,25 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!-- 内嵌 Tailscale（tsnet 用户态）的连接页文案。只在 values/ 与 values-zh/ 提供，
++     其余语言回落英文，不阻塞构建。 -->
++<resources>
++    <string name="tailnet_title">Tailnet (embedded)</string>
++    <string name="tailnet_sub">Run a Tailscale node inside Mika. No system VPN slot is used, so your own VPN keeps working.</string>
++    <string name="tailnet_enable">Enable Tailnet</string>
++    <string name="tailnet_enable_sub">Accepts connections from your tailnet only; the phone stays unreachable from the public internet.</string>
++    <string name="tailnet_hostname">Node name</string>
++    <string name="tailnet_hostname_hint">Shows up as this name in your tailnet</string>
++    <string name="tailnet_authkey">Auth key</string>
++    <string name="tailnet_authkey_hint">tskey-auth-… (leave empty to log in with a link)</string>
++    <string name="tailnet_authkey_saved">A key is saved. Enter a new one to replace it.</string>
++    <string name="tailnet_address">Tailnet address</string>
++    <string name="tailnet_copy_address">Copy address</string>
++    <string name="tailnet_login">Open login link</string>
++    <string name="tailnet_save">Save</string>
++    <string name="tailnet_status_off">Off</string>
++    <string name="tailnet_status_starting">Connecting…</string>
++    <string name="tailnet_status_online">Connected: %1$s</string>
++    <string name="tailnet_status_login">Waiting for login</string>
++    <string name="tailnet_status_unsupported">This build has no arm64 Tailnet library</string>
++    <string name="tailnet_status_failed">Failed: %1$s</string>
++    <string name="tailnet_intro">Mika joins your tailnet as its own node and listens there. Add the address above as a Streamable HTTP MCP server (path /mcp) with the access token from the MCP section.</string>
++</resources>
+diff --git a/app/src/main/res/values-ko/strings_tailnet.xml b/app/src/main/res/values-ko/strings_tailnet.xml
+new file mode 100644
+index 0000000..50675d2
+--- /dev/null
++++ b/app/src/main/res/values-ko/strings_tailnet.xml
+@@ -0,0 +1,25 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!-- 内嵌 Tailscale（tsnet 用户态）的连接页文案。只在 values/ 与 values-zh/ 提供，
++     其余语言回落英文，不阻塞构建。 -->
++<resources>
++    <string name="tailnet_title">Tailnet (embedded)</string>
++    <string name="tailnet_sub">Run a Tailscale node inside Mika. No system VPN slot is used, so your own VPN keeps working.</string>
++    <string name="tailnet_enable">Enable Tailnet</string>
++    <string name="tailnet_enable_sub">Accepts connections from your tailnet only; the phone stays unreachable from the public internet.</string>
++    <string name="tailnet_hostname">Node name</string>
++    <string name="tailnet_hostname_hint">Shows up as this name in your tailnet</string>
++    <string name="tailnet_authkey">Auth key</string>
++    <string name="tailnet_authkey_hint">tskey-auth-… (leave empty to log in with a link)</string>
++    <string name="tailnet_authkey_saved">A key is saved. Enter a new one to replace it.</string>
++    <string name="tailnet_address">Tailnet address</string>
++    <string name="tailnet_copy_address">Copy address</string>
++    <string name="tailnet_login">Open login link</string>
++    <string name="tailnet_save">Save</string>
++    <string name="tailnet_status_off">Off</string>
++    <string name="tailnet_status_starting">Connecting…</string>
++    <string name="tailnet_status_online">Connected: %1$s</string>
++    <string name="tailnet_status_login">Waiting for login</string>
++    <string name="tailnet_status_unsupported">This build has no arm64 Tailnet library</string>
++    <string name="tailnet_status_failed">Failed: %1$s</string>
++    <string name="tailnet_intro">Mika joins your tailnet as its own node and listens there. Add the address above as a Streamable HTTP MCP server (path /mcp) with the access token from the MCP section.</string>
++</resources>
+diff --git a/app/src/main/res/values-pt/strings_tailnet.xml b/app/src/main/res/values-pt/strings_tailnet.xml
+new file mode 100644
+index 0000000..50675d2
+--- /dev/null
++++ b/app/src/main/res/values-pt/strings_tailnet.xml
+@@ -0,0 +1,25 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!-- 内嵌 Tailscale（tsnet 用户态）的连接页文案。只在 values/ 与 values-zh/ 提供，
++     其余语言回落英文，不阻塞构建。 -->
++<resources>
++    <string name="tailnet_title">Tailnet (embedded)</string>
++    <string name="tailnet_sub">Run a Tailscale node inside Mika. No system VPN slot is used, so your own VPN keeps working.</string>
++    <string name="tailnet_enable">Enable Tailnet</string>
++    <string name="tailnet_enable_sub">Accepts connections from your tailnet only; the phone stays unreachable from the public internet.</string>
++    <string name="tailnet_hostname">Node name</string>
++    <string name="tailnet_hostname_hint">Shows up as this name in your tailnet</string>
++    <string name="tailnet_authkey">Auth key</string>
++    <string name="tailnet_authkey_hint">tskey-auth-… (leave empty to log in with a link)</string>
++    <string name="tailnet_authkey_saved">A key is saved. Enter a new one to replace it.</string>
++    <string name="tailnet_address">Tailnet address</string>
++    <string name="tailnet_copy_address">Copy address</string>
++    <string name="tailnet_login">Open login link</string>
++    <string name="tailnet_save">Save</string>
++    <string name="tailnet_status_off">Off</string>
++    <string name="tailnet_status_starting">Connecting…</string>
++    <string name="tailnet_status_online">Connected: %1$s</string>
++    <string name="tailnet_status_login">Waiting for login</string>
++    <string name="tailnet_status_unsupported">This build has no arm64 Tailnet library</string>
++    <string name="tailnet_status_failed">Failed: %1$s</string>
++    <string name="tailnet_intro">Mika joins your tailnet as its own node and listens there. Add the address above as a Streamable HTTP MCP server (path /mcp) with the access token from the MCP section.</string>
++</resources>
+diff --git a/app/src/main/res/values-ru/strings_tailnet.xml b/app/src/main/res/values-ru/strings_tailnet.xml
+new file mode 100644
+index 0000000..50675d2
+--- /dev/null
++++ b/app/src/main/res/values-ru/strings_tailnet.xml
+@@ -0,0 +1,25 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!-- 内嵌 Tailscale（tsnet 用户态）的连接页文案。只在 values/ 与 values-zh/ 提供，
++     其余语言回落英文，不阻塞构建。 -->
++<resources>
++    <string name="tailnet_title">Tailnet (embedded)</string>
++    <string name="tailnet_sub">Run a Tailscale node inside Mika. No system VPN slot is used, so your own VPN keeps working.</string>
++    <string name="tailnet_enable">Enable Tailnet</string>
++    <string name="tailnet_enable_sub">Accepts connections from your tailnet only; the phone stays unreachable from the public internet.</string>
++    <string name="tailnet_hostname">Node name</string>
++    <string name="tailnet_hostname_hint">Shows up as this name in your tailnet</string>
++    <string name="tailnet_authkey">Auth key</string>
++    <string name="tailnet_authkey_hint">tskey-auth-… (leave empty to log in with a link)</string>
++    <string name="tailnet_authkey_saved">A key is saved. Enter a new one to replace it.</string>
++    <string name="tailnet_address">Tailnet address</string>
++    <string name="tailnet_copy_address">Copy address</string>
++    <string name="tailnet_login">Open login link</string>
++    <string name="tailnet_save">Save</string>
++    <string name="tailnet_status_off">Off</string>
++    <string name="tailnet_status_starting">Connecting…</string>
++    <string name="tailnet_status_online">Connected: %1$s</string>
++    <string name="tailnet_status_login">Waiting for login</string>
++    <string name="tailnet_status_unsupported">This build has no arm64 Tailnet library</string>
++    <string name="tailnet_status_failed">Failed: %1$s</string>
++    <string name="tailnet_intro">Mika joins your tailnet as its own node and listens there. Add the address above as a Streamable HTTP MCP server (path /mcp) with the access token from the MCP section.</string>
++</resources>
+diff --git a/app/src/main/res/values-tr/strings_tailnet.xml b/app/src/main/res/values-tr/strings_tailnet.xml
+new file mode 100644
+index 0000000..50675d2
+--- /dev/null
++++ b/app/src/main/res/values-tr/strings_tailnet.xml
+@@ -0,0 +1,25 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!-- 内嵌 Tailscale（tsnet 用户态）的连接页文案。只在 values/ 与 values-zh/ 提供，
++     其余语言回落英文，不阻塞构建。 -->
++<resources>
++    <string name="tailnet_title">Tailnet (embedded)</string>
++    <string name="tailnet_sub">Run a Tailscale node inside Mika. No system VPN slot is used, so your own VPN keeps working.</string>
++    <string name="tailnet_enable">Enable Tailnet</string>
++    <string name="tailnet_enable_sub">Accepts connections from your tailnet only; the phone stays unreachable from the public internet.</string>
++    <string name="tailnet_hostname">Node name</string>
++    <string name="tailnet_hostname_hint">Shows up as this name in your tailnet</string>
++    <string name="tailnet_authkey">Auth key</string>
++    <string name="tailnet_authkey_hint">tskey-auth-… (leave empty to log in with a link)</string>
++    <string name="tailnet_authkey_saved">A key is saved. Enter a new one to replace it.</string>
++    <string name="tailnet_address">Tailnet address</string>
++    <string name="tailnet_copy_address">Copy address</string>
++    <string name="tailnet_login">Open login link</string>
++    <string name="tailnet_save">Save</string>
++    <string name="tailnet_status_off">Off</string>
++    <string name="tailnet_status_starting">Connecting…</string>
++    <string name="tailnet_status_online">Connected: %1$s</string>
++    <string name="tailnet_status_login">Waiting for login</string>
++    <string name="tailnet_status_unsupported">This build has no arm64 Tailnet library</string>
++    <string name="tailnet_status_failed">Failed: %1$s</string>
++    <string name="tailnet_intro">Mika joins your tailnet as its own node and listens there. Add the address above as a Streamable HTTP MCP server (path /mcp) with the access token from the MCP section.</string>
++</resources>
+diff --git a/app/src/main/res/values-vi/strings_tailnet.xml b/app/src/main/res/values-vi/strings_tailnet.xml
+new file mode 100644
+index 0000000..50675d2
+--- /dev/null
++++ b/app/src/main/res/values-vi/strings_tailnet.xml
+@@ -0,0 +1,25 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!-- 内嵌 Tailscale（tsnet 用户态）的连接页文案。只在 values/ 与 values-zh/ 提供，
++     其余语言回落英文，不阻塞构建。 -->
++<resources>
++    <string name="tailnet_title">Tailnet (embedded)</string>
++    <string name="tailnet_sub">Run a Tailscale node inside Mika. No system VPN slot is used, so your own VPN keeps working.</string>
++    <string name="tailnet_enable">Enable Tailnet</string>
++    <string name="tailnet_enable_sub">Accepts connections from your tailnet only; the phone stays unreachable from the public internet.</string>
++    <string name="tailnet_hostname">Node name</string>
++    <string name="tailnet_hostname_hint">Shows up as this name in your tailnet</string>
++    <string name="tailnet_authkey">Auth key</string>
++    <string name="tailnet_authkey_hint">tskey-auth-… (leave empty to log in with a link)</string>
++    <string name="tailnet_authkey_saved">A key is saved. Enter a new one to replace it.</string>
++    <string name="tailnet_address">Tailnet address</string>
++    <string name="tailnet_copy_address">Copy address</string>
++    <string name="tailnet_login">Open login link</string>
++    <string name="tailnet_save">Save</string>
++    <string name="tailnet_status_off">Off</string>
++    <string name="tailnet_status_starting">Connecting…</string>
++    <string name="tailnet_status_online">Connected: %1$s</string>
++    <string name="tailnet_status_login">Waiting for login</string>
++    <string name="tailnet_status_unsupported">This build has no arm64 Tailnet library</string>
++    <string name="tailnet_status_failed">Failed: %1$s</string>
++    <string name="tailnet_intro">Mika joins your tailnet as its own node and listens there. Add the address above as a Streamable HTTP MCP server (path /mcp) with the access token from the MCP section.</string>
++</resources>
+diff --git a/app/src/main/res/values-zh/strings_tailnet.xml b/app/src/main/res/values-zh/strings_tailnet.xml
+new file mode 100644
+index 0000000..53bb04b
+--- /dev/null
++++ b/app/src/main/res/values-zh/strings_tailnet.xml
+@@ -0,0 +1,23 @@
++<?xml version="1.0" encoding="utf-8"?>
++<resources>
++    <string name="tailnet_title">Tailnet（内嵌）</string>
++    <string name="tailnet_sub">在 Mika 里跑一个 Tailscale 节点。不占系统 VPN 槽位，你自己开的梯子照常工作。</string>
++    <string name="tailnet_enable">启用 Tailnet</string>
++    <string name="tailnet_enable_sub">只接受你 tailnet 里的连接；手机对公网仍然不可达。</string>
++    <string name="tailnet_hostname">节点名</string>
++    <string name="tailnet_hostname_hint">在 tailnet 里显示为这个名字</string>
++    <string name="tailnet_authkey">登录密钥</string>
++    <string name="tailnet_authkey_hint">tskey-auth-…（留空则用链接登录）</string>
++    <string name="tailnet_authkey_saved">已保存密钥。要换就填新的覆盖。</string>
++    <string name="tailnet_address">Tailnet 地址</string>
++    <string name="tailnet_copy_address">复制地址</string>
++    <string name="tailnet_login">打开登录链接</string>
++    <string name="tailnet_save">保存</string>
++    <string name="tailnet_status_off">已关闭</string>
++    <string name="tailnet_status_starting">正在连接…</string>
++    <string name="tailnet_status_online">已连接：%1$s</string>
++    <string name="tailnet_status_login">等待登录</string>
++    <string name="tailnet_status_unsupported">这个构建没带 arm64 的 Tailnet 库</string>
++    <string name="tailnet_status_failed">失败：%1$s</string>
++    <string name="tailnet_intro">Mika 作为独立节点加入你的 tailnet 并在其中监听。把上面的地址加成 Streamable HTTP MCP 服务器（路径 /mcp），令牌用 MCP 页里的访问令牌。</string>
++</resources>
+diff --git a/app/src/main/res/values/strings_tailnet.xml b/app/src/main/res/values/strings_tailnet.xml
+new file mode 100644
+index 0000000..50675d2
+--- /dev/null
++++ b/app/src/main/res/values/strings_tailnet.xml
+@@ -0,0 +1,25 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!-- 内嵌 Tailscale（tsnet 用户态）的连接页文案。只在 values/ 与 values-zh/ 提供，
++     其余语言回落英文，不阻塞构建。 -->
++<resources>
++    <string name="tailnet_title">Tailnet (embedded)</string>
++    <string name="tailnet_sub">Run a Tailscale node inside Mika. No system VPN slot is used, so your own VPN keeps working.</string>
++    <string name="tailnet_enable">Enable Tailnet</string>
++    <string name="tailnet_enable_sub">Accepts connections from your tailnet only; the phone stays unreachable from the public internet.</string>
++    <string name="tailnet_hostname">Node name</string>
++    <string name="tailnet_hostname_hint">Shows up as this name in your tailnet</string>
++    <string name="tailnet_authkey">Auth key</string>
++    <string name="tailnet_authkey_hint">tskey-auth-… (leave empty to log in with a link)</string>
++    <string name="tailnet_authkey_saved">A key is saved. Enter a new one to replace it.</string>
++    <string name="tailnet_address">Tailnet address</string>
++    <string name="tailnet_copy_address">Copy address</string>
++    <string name="tailnet_login">Open login link</string>
++    <string name="tailnet_save">Save</string>
++    <string name="tailnet_status_off">Off</string>
++    <string name="tailnet_status_starting">Connecting…</string>
++    <string name="tailnet_status_online">Connected: %1$s</string>
++    <string name="tailnet_status_login">Waiting for login</string>
++    <string name="tailnet_status_unsupported">This build has no arm64 Tailnet library</string>
++    <string name="tailnet_status_failed">Failed: %1$s</string>
++    <string name="tailnet_intro">Mika joins your tailnet as its own node and listens there. Add the address above as a Streamable HTTP MCP server (path /mcp) with the access token from the MCP section.</string>
++</resources>

@@ -1,0 +1,5 @@
+*.aar
+*.jar
+build/
+.gradle/
+local.properties
